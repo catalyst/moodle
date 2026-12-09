@@ -28,6 +28,7 @@ require_once(__DIR__.'/fixtures/lib.php');
  * @copyright  nicolas@moodle.com
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
+#[\PHPUnit\Framework\Attributes\CoversMethod(\grade_item::class, 'get_context')]
 final class grade_item_test extends \grade_base_testcase {
     public function test_grade_item(): void {
         $this->sub_test_grade_item_construct();
@@ -1234,5 +1235,143 @@ final class grade_item_test extends \grade_base_testcase {
 
         $this->expectException("moodle_exception");
         $gi2 = $gi->duplicate();
+    }
+
+    /**
+     * Test that get_context() returns the module context for an active module and course context for non-module items.
+     */
+    public function test_get_context(): void {
+        $course = $this->getDataGenerator()->create_course();
+        $assign = $this->getDataGenerator()->create_module('assign', ['course' => $course->id]);
+
+        $moditem = \grade_item::fetch([
+            'itemtype' => 'mod',
+            'itemmodule' => 'assign',
+            'iteminstance' => $assign->id,
+            'courseid' => $course->id,
+        ]);
+        $this->assertEquals(\core\context\module::instance($assign->cmid), $moditem->get_context());
+
+        $courseitem = \grade_item::fetch_course_item($course->id);
+        $this->assertEquals(\core\context\course::instance($course->id), $courseitem->get_context());
+    }
+
+    /**
+     * Test that get_context() returns the module context for a disabled module without rebuilding the course cache.
+     */
+    public function test_get_context_disabled_module(): void {
+        global $DB;
+
+        $course = $this->getDataGenerator()->create_course();
+        $assign = $this->getDataGenerator()->create_module('assign', ['course' => $course->id]);
+        $gradeitem = \grade_item::fetch([
+            'itemtype' => 'mod',
+            'itemmodule' => 'assign',
+            'iteminstance' => $assign->id,
+            'courseid' => $course->id,
+        ]);
+
+        // Disable the assign module site-wide and clear the static in-memory modinfo cache
+        // (simulating a subsequent request after enable_plugin() incremented course.cacherev).
+        \core\plugininfo\mod::enable_plugin('assign', 0);
+        \core_course\modinfo::clear_instance_cache($course->id);
+
+        $cacherevbefore = $DB->get_field('course', 'cacherev', ['id' => $course->id]);
+
+        $this->assertEquals(\core\context\module::instance($assign->cmid), $gradeitem->get_context());
+        $this->assertEquals(\core\context\module::instance($assign->cmid), $gradeitem->get_context());
+        $this->assertDebuggingNotCalled();
+        $this->assertEquals($cacherevbefore, $DB->get_field('course', 'cacherev', ['id' => $course->id]));
+    }
+
+    /**
+     * Test that get_context() falls back to course context with debugging for an orphaned module.
+     */
+    public function test_get_context_orphaned_module(): void {
+        global $DB;
+
+        $course = $this->getDataGenerator()->create_course();
+        $assign = $this->getDataGenerator()->create_module('assign', ['course' => $course->id]);
+        $gradeitem = \grade_item::fetch([
+            'itemtype' => 'mod',
+            'itemmodule' => 'assign',
+            'iteminstance' => $assign->id,
+            'courseid' => $course->id,
+        ]);
+
+        // Remove the course_modules record to simulate an orphaned grade item, then refresh modinfo.
+        $DB->delete_records('course_modules', ['id' => $assign->cmid]);
+        rebuild_course_cache($course->id, true);
+        get_fast_modinfo($course->id);
+
+        $cacherevbefore = $DB->get_field('course', 'cacherev', ['id' => $course->id]);
+
+        $this->assertEquals(\core\context\course::instance($course->id), $gradeitem->get_context());
+        $this->assertDebuggingCalled(get_string('moduleinstancedoesnotexist', 'error'));
+        $this->assertEquals(\core\context\course::instance($course->id), $gradeitem->get_context());
+        $this->assertDebuggingCalled(get_string('moduleinstancedoesnotexist', 'error'));
+        $this->assertEquals($cacherevbefore, $DB->get_field('course', 'cacherev', ['id' => $course->id]));
+    }
+
+    /**
+     * Test that get_context() falls back to course context without DB errors for an uninstalled module plugin.
+     */
+    public function test_get_context_uninstalled_module(): void {
+        global $DB;
+
+        $course = $this->getDataGenerator()->create_course();
+        $gradeitem = new \grade_item([
+            'courseid' => $course->id,
+            'itemtype' => 'mod',
+            'itemmodule' => 'nonexistentmod',
+            'iteminstance' => 999999,
+        ], false);
+
+        $cacherevbefore = $DB->get_field('course', 'cacherev', ['id' => $course->id]);
+
+        $this->assertEquals(\core\context\course::instance($course->id), $gradeitem->get_context());
+        $this->assertDebuggingCalled(get_string('moduleinstancedoesnotexist', 'error'));
+        $this->assertEquals(\core\context\course::instance($course->id), $gradeitem->get_context());
+        $this->assertDebuggingCalled(get_string('moduleinstancedoesnotexist', 'error'));
+        $this->assertEquals($cacherevbefore, $DB->get_field('course', 'cacherev', ['id' => $course->id]));
+    }
+
+    /**
+     * Test that get_context() returns the module context when modinfo is stale without rebuilding the course cache.
+     */
+    public function test_get_context_stale_modinfo(): void {
+        global $DB;
+
+        $course = $this->getDataGenerator()->create_course();
+        $assign = $this->getDataGenerator()->create_module('assign', ['course' => $course->id]);
+        $cm = get_fast_modinfo($course->id)->get_cm($assign->cmid);
+        $gradeitem = \grade_item::fetch([
+            'itemtype' => 'mod',
+            'itemmodule' => 'assign',
+            'iteminstance' => $assign->id,
+            'courseid' => $course->id,
+        ]);
+
+        // Simulate a stale modinfo cache where the module exists in the DB but is missing from the cached modinfo.
+        // The course_sections.sequence database field stores the ordered, comma-separated list of course_modules IDs
+        // belonging to a section; course_modinfo reads this list when building the cache and ignores any cm not in it.
+        // 1. Temporarily clear the section's sequence and rebuild/warm the cache so modinfo omits this module.
+        // 2. Restore the original sequence directly in the DB without rebuilding the cache, leaving modinfo stale.
+        $originalsequence = $DB->get_field('course_sections', 'sequence', ['id' => $cm->section]);
+        $DB->set_field('course_sections', 'sequence', '', ['id' => $cm->section]);
+        rebuild_course_cache($course->id, true);
+        get_fast_modinfo($course->id);
+        $DB->set_field('course_sections', 'sequence', $originalsequence, ['id' => $cm->section]);
+
+        // Sanity check: the stale cached modinfo does not contain the assign instance yet.
+        $this->assertArrayNotHasKey($assign->id, get_fast_modinfo($course->id)->instances['assign'] ?? []);
+
+        $cacherevbefore = $DB->get_field('course', 'cacherev', ['id' => $course->id]);
+
+        // Calling get_context() should fall back to DB lookup and return the module context without rebuilding cache.
+        $this->assertEquals(\core\context\module::instance($assign->cmid), $gradeitem->get_context());
+        $this->assertEquals(\core\context\module::instance($assign->cmid), $gradeitem->get_context());
+        $this->assertDebuggingNotCalled();
+        $this->assertEquals($cacherevbefore, $DB->get_field('course', 'cacherev', ['id' => $course->id]));
     }
 }
