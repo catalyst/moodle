@@ -2692,31 +2692,31 @@ class grade_item extends grade_object {
     public function get_context() {
         if ($this->itemtype == 'mod') {
             $modinfo = get_fast_modinfo($this->courseid);
-            // Sometimes the course module cache is out of date and needs to be rebuilt.
-            if (!isset($modinfo->instances[$this->itemmodule][$this->iteminstance])) {
-                rebuild_course_cache($this->courseid, true);
-                $modinfo = get_fast_modinfo($this->courseid);
+            if (isset($modinfo->instances[$this->itemmodule][$this->iteminstance])) {
+                $cm = $modinfo->instances[$this->itemmodule][$this->iteminstance];
+                return \context_module::instance($cm->id);
             }
 
-            // Even with a rebuilt cache the module does not exist. This means we are dealing
-            // with a mod plugin type that is disabled on the site (which are not included in the
-            // modinfo cache) or the database is in an invalid state. In the latter case we will
-            // log an error and return the course context, but the calling code should be updated.
-            if (!isset($modinfo->instances[$this->itemmodule][$this->iteminstance])) {
-                if ($cm = get_coursemodule_from_instance($this->itemmodule, $this->iteminstance)) {
-                    // Cache does not contain module plugins that are disabled.
-                    $context = \context_module::instance($cm->id);
-                } else {
-                    debugging(get_string('moduleinstancedoesnotexist', 'error'));
-                    $context = \context_course::instance($this->courseid);
+            // Modinfo excludes disabled modules (m.visible = 1) and may lag behind recent writes.
+            // Fall back to a direct DB lookup if the module plugin is still installed.
+            $installedmods = \core_plugin_manager::instance()->get_installed_plugins('mod');
+            if (isset($installedmods[$this->itemmodule])) {
+                $cm = get_coursemodule_from_instance(
+                    $this->itemmodule,
+                    $this->iteminstance,
+                    $this->courseid,
+                    false,
+                    IGNORE_MISSING
+                );
+                if ($cm) {
+                    return \context_module::instance($cm->id);
                 }
-            } else {
-                $cm = $modinfo->instances[$this->itemmodule][$this->iteminstance];
-                $context = \context_module::instance($cm->id);
             }
-        } else {
-            $context = \context_course::instance($this->courseid);
+
+            // The module does not exist in the DB (invalid state).
+            debugging(get_string('moduleinstancedoesnotexist', 'error'));
         }
-        return $context;
+
+        return \context_course::instance($this->courseid);
     }
 }
